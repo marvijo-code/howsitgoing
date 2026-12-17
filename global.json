@@ -4,6 +4,8 @@
     "Uno.Sdk": "6.2.29"
   },
   "sdk": {
+    "version": "9.0.300",
+    "rollForward": "latestFeature",
     "allowPrerelease": false
   }
 }
