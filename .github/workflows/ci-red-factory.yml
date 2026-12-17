@@ -1,0 +1,315 @@
+name: CI Red Software Factory
+
+on:
+  workflow_run:
+    workflows: ["Android Release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      simulate_workflow:
+        description: "Workflow name to simulate"
+        required: false
+        type: string
+        default: "Android Release"
+      simulate_conclusion:
+        description: "Simulated conclusion"
+        required: false
+        type: choice
+        options:
+          - failure
+          - success
+        default: failure
+
+permissions:
+  issues: write
+  actions: read
+  contents: read
+
+concurrency:
+  group: ci-red-factory-${{ github.event.workflow_run.name || format('sim-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  ci-red-factory:
+    name: Open, update, or close ci-red issue
+    runs-on: ${{ fromJSON(vars.CI_LIGHT_RUNNER || vars.CI_RUNNER || '["ubuntu-latest"]') }}
+    timeout-minutes: 5
+    steps:
+      - name: Handle CI red/green factory issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT_NAME: ${{ github.event_name }}
+          WR_ID: ${{ github.event.workflow_run.id }}
+          WR_NAME: ${{ github.event.workflow_run.name }}
+          WR_WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          WR_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WR_HTML_URL: ${{ github.event.workflow_run.html_url }}
+          SIM_WORKFLOW: ${{ inputs.simulate_workflow }}
+          SIM_CONCLUSION: ${{ inputs.simulate_conclusion }}
+          CURRENT_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CURRENT_SHA: ${{ github.sha }}
+          FALLBACK_WORKFLOW: "Android Release"
+        run: |
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          TOKEN = os.environ["GH_TOKEN"]
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          DEFAULT_BRANCH = os.environ["DEFAULT_BRANCH"]
+          EVENT_NAME = os.environ["EVENT_NAME"]
+          FALLBACK_WF = os.environ["FALLBACK_WORKFLOW"]
+
+
+          def gh_api(method: str, path: str, payload=None):
+              url = path if path.startswith("https://") else f"https://api.github.com{path}"
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              headers = {
+                  "Authorization": f"Bearer {TOKEN}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "ci-red-factory",
+              }
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      raw = resp.read().decode("utf-8")
+                      return resp.status, (json.loads(raw) if raw else None)
+              except urllib.error.HTTPError as exc:
+                  raw = exc.read().decode("utf-8", errors="replace")
+                  try:
+                      body = json.loads(raw) if raw else None
+                  except json.JSONDecodeError:
+                      body = raw
+                  return exc.code, body
+
+
+          def ensure_label(name: str, color: str):
+              qname = urllib.parse.quote(name, safe="")
+              status, _ = gh_api("GET", f"/repos/{REPO}/labels/{qname}")
+              if status == 404:
+                  c_status, c_body = gh_api(
+                      "POST", f"/repos/{REPO}/labels", {"name": name, "color": color}
+                  )
+                  if c_status not in (200, 201, 422):
+                      raise RuntimeError(f"Failed creating label {name}: {c_status} {c_body}")
+
+
+          def find_open_issue(title: str):
+              page = 1
+              while page <= 5:
+                  status, items = gh_api(
+                      "GET",
+                      f"/repos/{REPO}/issues?state=open&labels=ci-red&per_page=100&page={page}",
+                  )
+                  if status != 200 or not isinstance(items, list):
+                      raise RuntimeError(f"Failed listing issues: {status} {items}")
+                  for item in items:
+                      if "pull_request" in item:
+                          continue
+                      if item.get("title") == title:
+                          return item
+                  if len(items) < 100:
+                      break
+                  page += 1
+              return None
+
+
+          def main():
+              is_sim = EVENT_NAME == "workflow_dispatch"
+              if is_sim:
+                  wf_name = (os.environ.get("SIM_WORKFLOW") or "").strip() or FALLBACK_WF
+                  conclusion = (os.environ.get("SIM_CONCLUSION") or "failure").strip()
+                  wr_id = ""
+                  wf_id = ""
+                  head_sha = os.environ.get("CURRENT_SHA", "")
+                  run_url = os.environ.get("CURRENT_RUN_URL", "")
+                  title_suffix = " (simulated)"
+              else:
+                  wr_branch = os.environ.get("WR_HEAD_BRANCH", "")
+                  if wr_branch != DEFAULT_BRANCH:
+                      print(f"Ignoring workflow_run on branch '{wr_branch}' (default: '{DEFAULT_BRANCH}').")
+                      return 0
+                  conclusion = (os.environ.get("WR_CONCLUSION") or "").strip()
+                  if conclusion in ("cancelled", "skipped", ""):
+                      print(f"Ignoring workflow_run conclusion '{conclusion}'.")
+                      return 0
+                  wf_name = os.environ.get("WR_NAME", "")
+                  wr_id = os.environ.get("WR_ID", "")
+                  wf_id = os.environ.get("WR_WORKFLOW_ID", "")
+                  head_sha = os.environ.get("WR_HEAD_SHA", "")
+                  run_url = os.environ.get("WR_HTML_URL", "")
+                  title_suffix = ""
+
+              is_red = conclusion in ("failure", "timed_out", "startup_failure")
+              is_green = conclusion == "success"
+              if not is_red and not is_green:
+                  print(f"Ignoring conclusion '{conclusion}'.")
+                  return 0
+
+              if not is_sim and wf_id:
+                  qbranch = urllib.parse.quote(DEFAULT_BRANCH, safe="")
+                  status, runs_data = gh_api(
+                      "GET",
+                      f"/repos/{REPO}/actions/workflows/{wf_id}/runs?branch={qbranch}&status=completed&per_page=20",
+                  )
+                  if status != 200 or not isinstance(runs_data, dict):
+                      raise RuntimeError(f"Failed fetching workflow runs: {status} {runs_data}")
+                  finished = [
+                      r
+                      for r in runs_data.get("workflow_runs", [])
+                      if r.get("conclusion") in ("success", "failure", "timed_out", "startup_failure")
+                  ]
+                  if finished:
+                      finished.sort(
+                          key=lambda r: (r.get("created_at", ""), int(r.get("id", 0))),
+                          reverse=True,
+                      )
+                      newest = finished[0]
+                      if str(newest.get("id")) != str(wr_id):
+                          print(
+                              f"Skipping run {wr_id} ({conclusion}); newest finished run on {DEFAULT_BRANCH} is {newest.get('id')} ({newest.get('conclusion')})."
+                          )
+                          return 0
+
+              failing_lines = []
+              if is_red:
+                  if not is_sim and wr_id:
+                      status, jobs_data = gh_api(
+                          "GET", f"/repos/{REPO}/actions/runs/{wr_id}/jobs?filter=latest&per_page=100"
+                      )
+                      if status != 200 or not isinstance(jobs_data, dict):
+                          raise RuntimeError(f"Failed fetching jobs for run {wr_id}: {status} {jobs_data}")
+                      jobs = jobs_data.get("jobs", [])
+                      failed_jobs = [
+                          j
+                          for j in jobs
+                          if j.get("conclusion") in ("failure", "timed_out", "startup_failure")
+                      ]
+                      if failed_jobs and all((j.get("steps") or []) == [] for j in failed_jobs):
+                          print(
+                              f"All failed jobs in run {wr_id} have 0 executed steps (runner quota/startup issue); exiting without opening issue."
+                          )
+                          return 0
+                      for j in failed_jobs:
+                          jname = j.get("name", "unknown job")
+                          bad_steps = [
+                              s.get("name", "unknown step")
+                              for s in (j.get("steps") or [])
+                              if s.get("conclusion") in ("failure", "timed_out")
+                          ]
+                          if bad_steps:
+                              failing_lines.append(f"- {jname}: {', '.join(bad_steps)}")
+                          else:
+                              failing_lines.append(f"- {jname} ({j.get('conclusion', 'failed')})")
+                  if not failing_lines:
+                      prefix = "Simulated " if is_sim else ""
+                      failing_lines.append(f"- {prefix}workflow conclusion `{conclusion}` for `{wf_name}`")
+
+              issue_title = f"ci-red: {wf_name} failed on {DEFAULT_BRANCH}{title_suffix}"
+              existing = find_open_issue(issue_title)
+
+              if is_red:
+                  for lname, lcolor in (
+                      ("ci-red", "d73a4a"),
+                      ("ci-failure", "b60205"),
+                      ("factory", "1d76db"),
+                      ("factory-ready", "0e8a16"),
+                  ):
+                      ensure_label(lname, lcolor)
+
+                  if existing:
+                      issue_num = existing["number"]
+                      comment_body = (
+                          f"Workflow `{wf_name}` failed again on `{DEFAULT_BRANCH}`.\n\n"
+                          f"- Commit SHA: `{head_sha}`\n"
+                          f"- Run URL: {run_url}\n"
+                          f"- Conclusion: `{conclusion}`\n\n"
+                          f"Failing jobs/steps:\n" + "\n".join(failing_lines)
+                      )
+                      c_status, c_body = gh_api(
+                          "POST",
+                          f"/repos/{REPO}/issues/{issue_num}/comments",
+                          {"body": comment_body},
+                      )
+                      if c_status not in (200, 201):
+                          raise RuntimeError(f"Failed commenting on issue #{issue_num}: {c_status} {c_body}")
+                      l_status, l_body = gh_api(
+                          "POST",
+                          f"/repos/{REPO}/issues/{issue_num}/labels",
+                          {"labels": ["ci-failure", "factory-ready"]},
+                      )
+                      if l_status not in (200, 201):
+                          raise RuntimeError(f"Failed adding labels on issue #{issue_num}: {l_status} {l_body}")
+                      print(f"Updated existing issue #{issue_num}: {issue_title}")
+                  else:
+                      issue_body = (
+                          f"## Problem\n"
+                          f"The `{wf_name}` workflow failed on `{DEFAULT_BRANCH}` with conclusion `{conclusion}`.\n\n"
+                          f"## Details\n"
+                          f"- Workflow: `{wf_name}`\n"
+                          f"- Branch: `{DEFAULT_BRANCH}`\n"
+                          f"- Commit SHA: `{head_sha}`\n"
+                          f"- Run URL: {run_url}\n\n"
+                          f"## Failing jobs/steps\n"
+                          + "\n".join(failing_lines)
+                          + "\n\n## Acceptance criteria\n"
+                          f"- Identify the root cause of the `{wf_name}` failure on `{DEFAULT_BRANCH}`.\n"
+                          f"- Fix the underlying issue with a minimal, verified PR targeting `{DEFAULT_BRANCH}`.\n"
+                          f"- Confirm `{wf_name}` passes green on `{DEFAULT_BRANCH}` after merge.\n"
+                      )
+                      i_status, i_body = gh_api(
+                          "POST",
+                          f"/repos/{REPO}/issues",
+                          {
+                              "title": issue_title,
+                              "body": issue_body,
+                              "labels": ["ci-red", "ci-failure", "factory", "factory-ready"],
+                          },
+                      )
+                      if i_status not in (200, 201):
+                          raise RuntimeError(f"Failed creating issue: {i_status} {i_body}")
+                      print(f"Created issue #{i_body.get('number')}: {issue_title}")
+              elif is_green:
+                  if existing:
+                      issue_num = existing["number"]
+                      comment_body = (
+                          f"Workflow `{wf_name}` is now green on `{DEFAULT_BRANCH}`.\n\n"
+                          f"- Commit SHA: `{head_sha}`\n"
+                          f"- Run URL: {run_url}\n"
+                          f"- Conclusion: `{conclusion}`\n\n"
+                          f"Closing this issue automatically."
+                      )
+                      c_status, c_body = gh_api(
+                          "POST",
+                          f"/repos/{REPO}/issues/{issue_num}/comments",
+                          {"body": comment_body},
+                      )
+                      if c_status not in (200, 201):
+                          raise RuntimeError(f"Failed commenting on issue #{issue_num}: {c_status} {c_body}")
+                      p_status, p_body = gh_api(
+                          "PATCH",
+                          f"/repos/{REPO}/issues/{issue_num}",
+                          {"state": "closed", "state_reason": "completed"},
+                      )
+                      if p_status != 200:
+                          raise RuntimeError(f"Failed closing issue #{issue_num}: {p_status} {p_body}")
+                      print(f"Closed issue #{issue_num}: {issue_title}")
+                  else:
+                      print(f"No open ci-red issue to close for '{issue_title}'.")
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF
