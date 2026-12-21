@@ -13,8 +13,12 @@ namespace HowsItGoing.Bridge.Security;
 /// </summary>
 public sealed class PairedDeviceStore
 {
+    internal static readonly TimeSpan DefaultLastSeenPersistInterval = TimeSpan.FromMinutes(1);
+
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly string _storePath;
+    private readonly TimeSpan _lastSeenPersistInterval;
+    private readonly TimeProvider _timeProvider;
     private PersistentDeviceState? _state;
 
     public PairedDeviceStore()
@@ -28,10 +32,20 @@ public sealed class PairedDeviceStore
     /// not the LOCALAPPDATA variable, so it cannot be redirected with an environment override.
     /// </param>
     public PairedDeviceStore(string localAppDataPath)
+        : this(localAppDataPath, DefaultLastSeenPersistInterval, TimeProvider.System)
+    {
+    }
+
+    internal PairedDeviceStore(
+        string localAppDataPath,
+        TimeSpan lastSeenPersistInterval,
+        TimeProvider? timeProvider = null)
     {
         var baseDirectory = Path.Combine(localAppDataPath, "HowsItGoing");
         Directory.CreateDirectory(baseDirectory);
         _storePath = Path.Combine(baseDirectory, "paired-devices.json");
+        _lastSeenPersistInterval = lastSeenPersistInterval;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     internal static string HashToken(string token) =>
@@ -46,7 +60,7 @@ public sealed class PairedDeviceStore
             DeviceId = Guid.NewGuid().ToString("N"),
             DeviceName = deviceName,
             TokenHash = HashToken(token),
-            PairedAt = DateTimeOffset.UtcNow
+            PairedAt = _timeProvider.GetUtcNow()
         };
 
         await _gate.WaitAsync(cancellationToken);
@@ -54,7 +68,7 @@ public sealed class PairedDeviceStore
         {
             var state = await LoadUnsafeAsync(cancellationToken);
             state.Devices.Add(device);
-            await SaveUnsafeAsync(cancellationToken);
+            await SaveUnsafeAsync();
         }
         finally
         {
@@ -66,10 +80,15 @@ public sealed class PairedDeviceStore
 
     /// <summary>
     /// Returns the matching device, comparing in fixed time so a wrong token cannot be narrowed
-    /// down by timing. Also stamps LastSeenAt.
+    /// down by timing. Also stamps LastSeenAt when the persist interval has elapsed.
     /// </summary>
     public async Task<PairedDeviceDto?> TryAuthenticateAsync(string presentedToken, CancellationToken cancellationToken)
     {
+        if (string.IsNullOrWhiteSpace(presentedToken))
+        {
+            return null;
+        }
+
         var presentedHash = Encoding.UTF8.GetBytes(HashToken(presentedToken));
 
         await _gate.WaitAsync(cancellationToken);
@@ -84,8 +103,13 @@ public sealed class PairedDeviceStore
                     continue;
                 }
 
-                device.LastSeenAt = DateTimeOffset.UtcNow;
-                await SaveUnsafeAsync(cancellationToken);
+                var now = _timeProvider.GetUtcNow();
+                if (device.LastSeenAt is null || now - device.LastSeenAt.Value >= _lastSeenPersistInterval)
+                {
+                    device.LastSeenAt = now;
+                    await SaveUnsafeAsync();
+                }
+
                 return new PairedDeviceDto(device.DeviceId, device.DeviceName, device.PairedAt, device.LastSeenAt);
             }
 
@@ -123,7 +147,7 @@ public sealed class PairedDeviceStore
                 string.Equals(device.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase)) > 0;
             if (removed)
             {
-                await SaveUnsafeAsync(cancellationToken);
+                await SaveUnsafeAsync();
             }
 
             return removed;
@@ -161,10 +185,43 @@ public sealed class PairedDeviceStore
         return _state;
     }
 
-    private async Task SaveUnsafeAsync(CancellationToken cancellationToken)
+    private async Task SaveUnsafeAsync()
     {
-        await using var stream = File.Create(_storePath);
-        await JsonSerializer.SerializeAsync(stream, _state, cancellationToken: cancellationToken);
+        // Write and flush to a sibling temp file ignoring request cancellation so a client
+        // disconnect cannot truncate paired-devices.json and wipe all paired devices.
+        var tempPath = $"{_storePath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await using (var stream = new FileStream(
+                tempPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 4096,
+                useAsync: true))
+            {
+                await JsonSerializer.SerializeAsync(stream, _state, cancellationToken: CancellationToken.None);
+                await stream.FlushAsync(CancellationToken.None);
+            }
+
+            File.Move(tempPath, _storePath, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch (IOException)
+            {
+                // Best-effort cleanup of temp file.
+            }
+
+            throw;
+        }
     }
 
     internal sealed class PersistentDeviceState

@@ -200,6 +200,90 @@ public sealed class PairingTests
         revokedContext.Response.StatusCode.Should().Be(StatusCodes.Status401Unauthorized);
     }
 
+    [Test]
+    public async Task Rapid_authentications_do_not_rewrite_store_on_every_request()
+    {
+        var paired = await _devices.AddAsync("Phone", CancellationToken.None);
+        var storeFile = Path.Combine(_appDataOverride, "HowsItGoing", "paired-devices.json");
+
+        var first = await _devices.TryAuthenticateAsync(paired.AccessToken, CancellationToken.None);
+        first.Should().NotBeNull();
+        first!.LastSeenAt.Should().NotBeNull();
+
+        var writeTimeAfterFirst = File.GetLastWriteTimeUtc(storeFile);
+        var contentAfterFirst = await File.ReadAllTextAsync(storeFile);
+
+        await Task.Delay(25);
+        var second = await _devices.TryAuthenticateAsync(paired.AccessToken, CancellationToken.None);
+        second.Should().NotBeNull();
+        second!.DeviceId.Should().Be(paired.DeviceId);
+        second.LastSeenAt.Should().Be(first.LastSeenAt);
+
+        File.GetLastWriteTimeUtc(storeFile).Should().Be(writeTimeAfterFirst);
+        (await File.ReadAllTextAsync(storeFile)).Should().Be(contentAfterFirst);
+    }
+
+    [Test]
+    public async Task Whitespace_token_is_rejected_without_creating_store_file()
+    {
+        var storeFile = Path.Combine(_appDataOverride, "HowsItGoing", "paired-devices.json");
+
+        (await _devices.TryAuthenticateAsync("", CancellationToken.None)).Should().BeNull();
+        (await _devices.TryAuthenticateAsync("   ", CancellationToken.None)).Should().BeNull();
+
+        File.Exists(storeFile).Should().BeFalse();
+    }
+
+    [Test]
+    public async Task Last_seen_is_persisted_once_throttle_interval_elapses()
+    {
+        var clock = new ManualTimeProvider(new DateTimeOffset(2026, 12, 21, 8, 0, 0, TimeSpan.Zero));
+        var store = new PairedDeviceStore(_appDataOverride, TimeSpan.FromMinutes(1), clock);
+        var storeFile = Path.Combine(_appDataOverride, "HowsItGoing", "paired-devices.json");
+
+        var paired = await store.AddAsync("Phone", CancellationToken.None);
+
+        var first = await store.TryAuthenticateAsync(paired.AccessToken, CancellationToken.None);
+        first.Should().NotBeNull();
+        first!.LastSeenAt.Should().Be(clock.GetUtcNow());
+
+        var writeTimeAfterFirst = File.GetLastWriteTimeUtc(storeFile);
+        var contentAfterFirst = await File.ReadAllTextAsync(storeFile);
+
+        clock.Advance(TimeSpan.FromSeconds(59));
+        var withinWindow = await store.TryAuthenticateAsync(paired.AccessToken, CancellationToken.None);
+        withinWindow.Should().NotBeNull();
+        withinWindow!.LastSeenAt.Should().Be(first.LastSeenAt);
+        File.GetLastWriteTimeUtc(storeFile).Should().Be(writeTimeAfterFirst);
+        (await File.ReadAllTextAsync(storeFile)).Should().Be(contentAfterFirst);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var afterWindow = await store.TryAuthenticateAsync(paired.AccessToken, CancellationToken.None);
+        afterWindow.Should().NotBeNull();
+        afterWindow!.LastSeenAt.Should().Be(clock.GetUtcNow());
+
+        var freshStore = new PairedDeviceStore(_appDataOverride);
+        var persisted = await freshStore.ListAsync(CancellationToken.None);
+        persisted.Should().ContainSingle(d => d.DeviceId == paired.DeviceId && d.LastSeenAt == clock.GetUtcNow());
+    }
+
+    [Test]
+    public async Task Store_writes_leave_no_temp_files_and_remain_readable_by_fresh_instance()
+    {
+        var paired = await _devices.AddAsync("Phone", CancellationToken.None);
+        var authenticated = await _devices.TryAuthenticateAsync(paired.AccessToken, CancellationToken.None);
+        authenticated.Should().NotBeNull();
+
+        var storeDirectory = Path.Combine(_appDataOverride, "HowsItGoing");
+        Directory.GetFiles(storeDirectory, "*.tmp").Should().BeEmpty();
+
+        var freshStore = new PairedDeviceStore(_appDataOverride);
+        var listed = await freshStore.ListAsync(CancellationToken.None);
+        listed.Should().ContainSingle(d => d.DeviceId == paired.DeviceId && d.LastSeenAt == authenticated!.LastSeenAt);
+        (await freshStore.TryAuthenticateAsync(paired.AccessToken, CancellationToken.None)).Should().NotBeNull();
+        Directory.GetFiles(storeDirectory, "*.tmp").Should().BeEmpty();
+    }
+
     private static DefaultHttpContext CreateContext(string path, IPAddress remoteIp, string? bearerToken = null)
     {
         var context = new DefaultHttpContext
@@ -230,6 +314,15 @@ public sealed class PairingTests
 
         await middleware.InvokeAsync(context, _devices);
         return reachedNext;
+    }
+
+    private sealed class ManualTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        private DateTimeOffset _utcNow = utcNow;
+
+        public override DateTimeOffset GetUtcNow() => _utcNow;
+
+        public void Advance(TimeSpan delta) => _utcNow = _utcNow.Add(delta);
     }
 
     private sealed class StaticOptionsMonitor<T>(T currentValue) : IOptionsMonitor<T>
