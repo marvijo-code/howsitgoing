@@ -4,6 +4,7 @@ on:
   workflow_run:
     workflows: ["Android Release"]
     types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       simulate_workflow:
